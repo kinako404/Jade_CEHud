@@ -194,6 +194,9 @@ public class RayTracing {
 				target.getType() == EntityTypes.ITEM) {
 			return false;
 		}
+		if (CEHudClient.isMobEntity(target, viewEntity)) {
+			return true;
+		}
 		if (CEHudClient.isFurnitureEntity(target.getId())) {
 			return true;
 		}

@@ -17,8 +17,8 @@ import net.minecraft.resources.Identifier;
  * Strings are MC strings (VarInt byte length + UTF-8). Components are JSON text components.
  */
 public final class CEHudPackets {
-	/** Newest protocol this client speaks (sent in {@link Hello}); 2 adds {@link Harvest}. */
-	public static final int PROTOCOL = 2;
+	/** Newest protocol this client speaks (sent in {@link Hello}); 2 adds {@link Harvest}, 3 adds {@link Vitals mobs}. */
+	public static final int PROTOCOL = 3;
 	public static final int MIN_PROTOCOL = 1;
 	public static final String NAMESPACE = "cehud";
 
@@ -26,6 +26,8 @@ public final class CEHudPackets {
 	public static final byte KIND_BLOCK = 1;
 	public static final byte KIND_VANILLA = 2;
 	public static final byte KIND_ENTITY = 3;
+	public static final byte KIND_MOB = 4;
+	public static final byte KIND_NO_MOB = 5;
 
 	private CEHudPackets() {
 	}
@@ -100,15 +102,37 @@ public final class CEHudPackets {
 	}
 
 	/**
+	 * Health and armor of a mob; {@code maxHealth} is 0 when it has none to show (vehicles).
+	 * Wire: float health, float maxHealth, float absorption, VarInt armor, byte flags (1: frozen).
+	 */
+	public record Vitals(float health, float maxHealth, float absorption, int armor, boolean frozen) {
+		static Vitals read(FriendlyByteBuf buf) {
+			return new Vitals(buf.readFloat(), buf.readFloat(), buf.readFloat(), buf.readVarInt(), (buf.readByte() & 1) != 0);
+		}
+
+		void write(FriendlyByteBuf buf) {
+			buf.writeFloat(health);
+			buf.writeFloat(maxHealth);
+			buf.writeFloat(absorption);
+			buf.writeVarInt(armor);
+			buf.writeByte(frozen ? 1 : 0);
+		}
+	}
+
+	/**
 	 * S2C {@code cehud:target}: the server's view of what the player is looking at.
 	 * <ul>
 	 *     <li>RESET: forget everything (HUD turned off for this player)</li>
 	 *     <li>BLOCK: int x, y, z, then {@link Info}</li>
 	 *     <li>VANILLA: int x, y, z — the block there is not a CraftEngine block</li>
 	 *     <li>ENTITY: VarInt count, VarInt entity ids, then {@link Info} (CraftEngine furniture hitboxes)</li>
+	 *     <li>MOB (protocol 3): like ENTITY, then {@link Vitals} — the mob or vehicle the player looks at: its host entity and
+	 *     hit boxes. There is only one; it replaces the last</li>
+	 *     <li>NO_MOB (protocol 3): forget the mob</li>
 	 * </ul>
 	 */
-	public record Target(int protocol, byte kind, int x, int y, int z, int[] entityIds, @Nullable Info info)
+	public record Target(int protocol, byte kind, int x, int y, int z, int[] entityIds, @Nullable Info info,
+			@Nullable Vitals vitals)
 			implements CustomPacketPayload {
 		public static final Type<Target> TYPE = new Type<>(Identifier.fromNamespaceAndPath(NAMESPACE, "target"));
 		public static final StreamCodec<RegistryFriendlyByteBuf, Target> CODEC = StreamCodec.of(Target::write, Target::read);
@@ -117,12 +141,13 @@ public final class CEHudPackets {
 			int protocol = buf.readVarInt();
 			if (!isSupported(protocol)) {
 				buf.skipBytes(buf.readableBytes());
-				return new Target(protocol, KIND_RESET, 0, 0, 0, new int[0], null);
+				return new Target(protocol, KIND_RESET, 0, 0, 0, new int[0], null, null);
 			}
 			byte kind = buf.readByte();
 			int x = 0, y = 0, z = 0;
 			int[] ids = new int[0];
 			Info info = null;
+			Vitals vitals = null;
 			switch (kind) {
 				case KIND_BLOCK, KIND_VANILLA -> {
 					x = buf.readInt();
@@ -132,16 +157,19 @@ public final class CEHudPackets {
 						info = Info.read(buf, protocol);
 					}
 				}
-				case KIND_ENTITY -> {
+				case KIND_ENTITY, KIND_MOB -> {
 					ids = new int[buf.readVarInt()];
 					for (int i = 0; i < ids.length; i++) {
 						ids[i] = buf.readVarInt();
 					}
 					info = Info.read(buf, protocol);
+					if (kind == KIND_MOB) {
+						vitals = Vitals.read(buf);
+					}
 				}
 				default -> buf.skipBytes(buf.readableBytes());
 			}
-			return new Target(protocol, kind, x, y, z, ids, info);
+			return new Target(protocol, kind, x, y, z, ids, info, vitals);
 		}
 
 		private static void write(RegistryFriendlyByteBuf buf, Target target) {
@@ -156,13 +184,16 @@ public final class CEHudPackets {
 						target.info.write(buf, target.protocol);
 					}
 				}
-				case KIND_ENTITY -> {
+				case KIND_ENTITY, KIND_MOB -> {
 					buf.writeVarInt(target.entityIds.length);
 					for (int id : target.entityIds) {
 						buf.writeVarInt(id);
 					}
 					if (target.info != null) {
 						target.info.write(buf, target.protocol);
+					}
+					if (target.vitals != null) {
+						target.vitals.write(buf);
 					}
 				}
 				default -> {
