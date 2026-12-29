@@ -22,7 +22,11 @@ import com.mojang.serialization.JsonOps;
 import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.ints.IntSet;
+import it.unimi.dsi.fastutil.ints.IntSets;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Hud;
 import net.minecraft.client.gui.layouts.LayoutElement;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
@@ -54,6 +58,8 @@ import snownee.jade.api.ui.JadeUI;
 import snownee.jade.impl.BlockAccessorImpl;
 import snownee.jade.impl.EntityAccessorImpl;
 import snownee.jade.impl.Tooltip;
+import snownee.jade.impl.ui.ArmorElement;
+import snownee.jade.impl.ui.HealthElement;
 
 /**
  * Client side of the CEBlockHud bridge. CraftEngine blocks look like vanilla carrier blocks (or, with the CraftEngine
@@ -84,6 +90,8 @@ public final class CEHudClient {
 	private static final Map<BlockPos, Entry> blocks = lru();
 	private static final Map<BlockPos, Boolean> vanillaBlocks = lru();
 	private static final Int2ObjectMap<Entry> entities = new Int2ObjectOpenHashMap<>();
+	private static IntSet mobIds = IntSets.EMPTY_SET;
+	private static @Nullable Entry mob;
 	private static @Nullable ClientLevel level;
 	private static @Nullable BlockPos pendingPos;
 	private static long pendingSince;
@@ -91,7 +99,7 @@ public final class CEHudClient {
 	private static @Nullable Entry matched;
 
 	private record Entry(Component name, Component source, List<Component> extras, ItemStack icon,
-			CEHudPackets.@Nullable Harvest harvest, List<ItemStack> tools) {
+			CEHudPackets.@Nullable Harvest harvest, List<ItemStack> tools, CEHudPackets.@Nullable Vitals vitals) {
 	}
 
 	private CEHudClient() {
@@ -107,6 +115,7 @@ public final class CEHudClient {
 		blocks.clear();
 		vanillaBlocks.clear();
 		entities.clear();
+		forgetMob();
 		pendingPos = null;
 		matchedAccessor = null;
 		matched = null;
@@ -114,6 +123,27 @@ public final class CEHudClient {
 
 	public static boolean isFurnitureEntity(int entityId) {
 		return serverSupported && entities.containsKey(entityId);
+	}
+
+	private static void forgetMob() {
+		mobIds = IntSets.EMPTY_SET;
+		mob = null;
+	}
+
+	/**
+	 * The mob or vehicle the server says the player looks at: its host is invisible, so Jade would pass through it.
+	 */
+	public static boolean isMobEntity(Entity target, Entity viewEntity) {
+		return serverSupported && mobIds.contains(target.getId()) && !target.isRemoved() && !isRiding(viewEntity, target);
+	}
+
+	private static boolean isRiding(Entity viewEntity, Entity target) {
+		for (Entity vehicle = viewEntity.getVehicle(); vehicle != null; vehicle = vehicle.getVehicle()) {
+			if (vehicle == target || mobIds.contains(vehicle.getId())) {
+				return true;
+			}
+		}
+		return target.hasIndirectPassenger(viewEntity) || viewEntity.hasIndirectPassenger(target);
 	}
 
 	/**
@@ -171,7 +201,7 @@ public final class CEHudClient {
 			case CEHudPackets.KIND_BLOCK -> {
 				BlockPos pos = new BlockPos(payload.x(), payload.y(), payload.z());
 				vanillaBlocks.remove(pos);
-				blocks.put(pos, toEntry(payload.info()));
+				blocks.put(pos, toEntry(payload.info(), null));
 			}
 			case CEHudPackets.KIND_VANILLA -> {
 				BlockPos pos = new BlockPos(payload.x(), payload.y(), payload.z());
@@ -179,7 +209,7 @@ public final class CEHudClient {
 				vanillaBlocks.put(pos, Boolean.TRUE);
 			}
 			case CEHudPackets.KIND_ENTITY -> {
-				Entry entry = toEntry(payload.info());
+				Entry entry = toEntry(payload.info(), null);
 				if (entities.size() > MAX_ENTRIES) {
 					entities.clear();
 				}
@@ -187,6 +217,11 @@ public final class CEHudClient {
 					entities.put(id, entry);
 				}
 			}
+			case CEHudPackets.KIND_MOB -> {
+				mobIds = new IntOpenHashSet(payload.entityIds());
+				mob = toEntry(payload.info(), payload.vitals());
+			}
+			case CEHudPackets.KIND_NO_MOB -> forgetMob();
 			default -> {
 			}
 		}
@@ -232,7 +267,8 @@ public final class CEHudClient {
 			return accessor;
 		}
 		if (accessor instanceof EntityAccessorImpl entityAccessor) {
-			Entry entry = entities.get(entityAccessor.getEntity().getId());
+			Entity entity = entityAccessor.getEntity();
+			Entry entry = mob != null && mobIds.contains(entity.getId()) ? mob : entities.get(entity.getId());
 			if (entry != null) {
 				entityAccessor.setServersideRep(representation(entry, new ItemStack(Items.PAPER)));
 				matchedAccessor = accessor;
@@ -260,10 +296,43 @@ public final class CEHudClient {
 			index++;
 			tooltip.add(Math.min(index, tooltip.size()), JadeUI.text(extra).tag(EXTRA_TAG));
 		}
+		if (entry.vitals() != null) {
+			addVitals(tooltip, index + 1 - entry.extras().size(), entry.vitals());
+		}
 		if (entry.harvest() != null) {
 			addHarvest(tooltip, entry, accessor.getPlayer());
 		}
+		if (entry.vitals() != null && entry.icon().isEmpty()) {
+			root.setIcon(null);
+			return;
+		}
 		tooltip.setIcon(IThemeHelper.get().theme().modifyIcon(JadeUI.item(accessor.getServersideRep())));
+	}
+
+	/** Same layout and options as Jade's EntityHealthAndArmorProvider, but with the mob's values instead of its host's. */
+	private static void addVitals(Tooltip tooltip, int index, CEHudPackets.Vitals vitals) {
+		IPluginConfig config = IWailaConfig.get().plugin();
+		HealthElement health = null;
+		ArmorElement armor = null;
+		if (config.get(JadeIds.MC_ENTITY_HEALTH) && vitals.maxHealth() > 0) {
+			health = new HealthElement(vitals.frozen() ? Hud.HeartType.FROZEN : Hud.HeartType.NORMAL,
+					vitals.maxHealth(), vitals.health(), vitals.absorption());
+			health.tag(JadeIds.MC_ENTITY_HEALTH);
+		}
+		if (config.get(JadeIds.MC_ENTITY_ARMOR) && vitals.armor() > 0) {
+			armor = new ArmorElement(vitals.armor());
+			armor.tag(JadeIds.MC_ENTITY_ARMOR);
+		}
+		if (health != null && armor != null && health.showText() && armor.showText()) {
+			tooltip.add(Math.min(index, tooltip.size()), List.of(health, JadeUI.spacer(4, 0), armor));
+			return;
+		}
+		if (armor != null) {
+			tooltip.add(Math.min(index, tooltip.size()), armor);
+		}
+		if (health != null) {
+			tooltip.add(Math.min(index, tooltip.size()), health);
+		}
 	}
 
 	/** Same layout and options as Jade's HarvestToolProvider, but with the server's answer for the CE block. */
@@ -330,9 +399,9 @@ public final class CEHudClient {
 		return stack;
 	}
 
-	private static Entry toEntry(CEHudPackets.@Nullable Info info) {
+	private static Entry toEntry(CEHudPackets.@Nullable Info info, CEHudPackets.@Nullable Vitals vitals) {
 		if (info == null) {
-			return new Entry(Component.empty(), Component.empty(), List.of(), ItemStack.EMPTY, null, List.of());
+			return new Entry(Component.empty(), Component.empty(), List.of(), ItemStack.EMPTY, null, List.of(), vitals);
 		}
 		List<Component> extras = new ArrayList<>(info.extraJson().size());
 		for (String json : info.extraJson()) {
@@ -348,7 +417,7 @@ public final class CEHudClient {
 			}
 		}
 		return new Entry(parse(info.nameJson()), parse(info.sourceJson()), List.copyOf(extras),
-				icon(info.iconItem(), info.iconModel()), info.harvest(), List.copyOf(tools));
+				icon(info.iconItem(), info.iconModel()), info.harvest(), List.copyOf(tools), vitals);
 	}
 
 	private static Component parse(String json) {
